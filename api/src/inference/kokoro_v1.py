@@ -1,9 +1,12 @@
 """Clean Kokoro implementation with controlled resource management."""
 
+import asyncio
 import os
 import threading
+from collections import OrderedDict
 from typing import AsyncGenerator, Dict, Optional, Tuple, Union
 
+import aiofiles.os
 import numpy as np
 import torch
 from kokoro import KModel, KPipeline
@@ -14,6 +17,94 @@ from ..core.config import settings
 from ..core.model_config import model_config
 from ..structures.schemas import WordTimestamp
 from .base import AudioChunk, BaseModelBackend
+
+# Distinct voices and mixes held in memory; each is about half a megabyte
+VOICE_CACHE_SIZE = 64
+
+_ESPEAK_TS_SCALE = (
+    2.0 / 80.0
+)  # pred_dur unit -> seconds (matches KPipeline.join_timestamps)
+
+
+def _espeak_word_timestamps(graphemes, phonemes, pred_dur, g2p=None):
+    """Derive word timestamps for espeak-based (non-English) pipelines.
+
+    KPipeline attaches timed tokens only for English (misaki G2P) voices, but
+    the model predicts a duration for every phoneme in every language (the
+    audio is rendered from exactly those durations). pred_dur[0] is BOS and
+    pred_dur[1 + i] covers phonemes[i], so summing per-character durations and
+    splitting at the phoneme string's spaces yields exact word times.
+
+    Words espeak expands into several spoken words (numbers, some
+    abbreviations) are reconciled by re-phonemizing per word via `g2p`; if the
+    counts still disagree, returns None so the caller emits no timestamps and
+    clients can fall back to their own handling.
+    """
+    try:
+        if pred_dur is None or not phonemes or len(pred_dur) < len(phonemes) + 1:
+            return None
+        words = graphemes.split()
+        if not words:
+            return None
+        durations = [dur * _ESPEAK_TS_SCALE for dur in pred_dur.tolist()]
+        groups = []  # [start, end) seconds per space-separated phoneme group
+        now = durations[0]
+        start = None
+        for i, ch in enumerate(phonemes):
+            if ch.isspace():
+                if start is not None:
+                    groups.append((start, now))
+                    start = None
+            elif start is None:
+                start = now
+            now += durations[1 + i]
+        if start is not None:
+            groups.append((start, now))
+
+        if len(groups) != len(words):
+            if g2p is None:
+                return None
+            counts = []
+            for word in words:
+                phones = g2p(word)
+                if isinstance(phones, tuple):
+                    phones = phones[0]
+                counts.append(max(len((phones or "").split()), 1))
+            if sum(counts) != len(groups):
+                return None
+            merged, group_idx = [], 0
+            for count in counts:
+                merged.append((groups[group_idx][0], groups[group_idx + count - 1][1]))
+                group_idx += count
+            groups = merged
+
+        return [
+            WordTimestamp(word=word, start_time=round(start, 3), end_time=round(end, 3))
+            for word, (start, end) in zip(words, groups)
+        ]
+    except Exception as e:
+        logger.warning(f"espeak timestamp mapping failed: {e}")
+        return None
+
+
+def _configure_rocm_backend() -> None:
+    """Disable MIOpen on ROCm.
+
+    MIOpen compiles a kernel per unseen tensor shape, and Kokoro's decoder
+    length varies with the input text, so nearly every request pays that
+    compile: 2433ms per generation against 268ms without, on gfx1100.
+    warmup_miopen.py does not help, as shape is not a function of phoneme
+    count.
+
+    ENABLE_MIOPEN=true keeps MIOpen. CUDA is unaffected.
+    """
+    if not torch.version.hip:
+        return
+    if settings.enable_miopen:
+        logger.info("MIOpen left enabled via ENABLE_MIOPEN")
+        return
+    torch.backends.cudnn.enabled = False
+    logger.info("ROCm detected: MIOpen disabled to avoid per-shape kernel compilation")
 
 
 class KokoroV1(BaseModelBackend):
@@ -27,6 +118,48 @@ class KokoroV1(BaseModelBackend):
         self._model: Optional[KModel] = None
         self._pipelines: Dict[str, KPipeline] = {}  # Store pipelines by lang_code
         self._pipeline_lock = threading.Lock()
+        self._voice_cache: OrderedDict[str, torch.Tensor] = (
+            OrderedDict()
+        )  # LRU of voice tensors by path
+        self._inference_lock = threading.Lock()  # one model call at a time
+
+    def _next_locked(self, results, done):
+        with self._inference_lock:
+            return next(results, done)
+
+    async def _iterate_off_loop(self, results):
+        """Step a pipeline generator in a worker thread so the event loop keeps serving."""
+        done = object()
+        while (
+            result := await asyncio.to_thread(self._next_locked, results, done)
+        ) is not done:
+            yield result
+
+    async def _get_voice_tensor(self, voice_path: str) -> torch.Tensor:
+        """Load voice tensor with in-memory caching to avoid repeated file I/O.
+
+        Args:
+            voice_path: Path to the .pt voice file
+
+        Returns:
+            Voice tensor on the target device
+        """
+        cache_key = f"{voice_path}:{self._device}"
+        if cache_key in self._voice_cache:
+            self._voice_cache.move_to_end(cache_key)
+        else:
+            self._voice_cache[cache_key] = await paths.load_voice_tensor(
+                voice_path, device=self._device
+            )
+            logger.debug(f"Cached voice tensor from {voice_path}")
+            while len(self._voice_cache) > VOICE_CACHE_SIZE:
+                self._voice_cache.popitem(last=False)
+        return self._voice_cache[cache_key]
+
+    def forget_voice(self, voice_path: str) -> None:
+        """Drop a pack's cached tensor."""
+        for key in [k for k in self._voice_cache if k.startswith(f"{voice_path}:")]:
+            del self._voice_cache[key]
 
     async def load_model(self, path: str) -> None:
         """Load pre-baked model.
@@ -42,7 +175,7 @@ class KokoroV1(BaseModelBackend):
             model_path = await paths.get_model_path(path)
             config_path = os.path.join(os.path.dirname(model_path), "config.json")
 
-            if not os.path.exists(config_path):
+            if not await aiofiles.os.path.exists(config_path):
                 raise RuntimeError(f"Config file not found: {config_path}")
 
             logger.info(f"Loading Kokoro model on {self._device}")
@@ -51,7 +184,7 @@ class KokoroV1(BaseModelBackend):
 
             # Load model and let KModel handle device mapping
             self._model = KModel(
-                config=config_path, model=model_path, repo_id=settings.repo_id
+                repo_id=settings.model_repo_id, config=config_path, model=model_path
             ).eval()
             # For MPS, manually move ISTFT layers to CPU while keeping rest on MPS
             if self._device == "mps":
@@ -60,12 +193,14 @@ class KokoroV1(BaseModelBackend):
                 )
                 self._model = self._model.to(torch.device("mps"))
             elif self._device == "cuda":
+                # ROCm reports device "cuda", so this is the ROCm path too.
+                _configure_rocm_backend()
                 self._model = self._model.cuda()
             else:
                 self._model = self._model.cpu()
 
-        except FileNotFoundError as e:
-            raise e
+        except FileNotFoundError:
+            raise
         except Exception as e:
             raise RuntimeError(f"Failed to load Kokoro model: {e}")
 
@@ -88,16 +223,16 @@ class KokoroV1(BaseModelBackend):
             if lang_code == "z" and "a" not in self._pipelines:
                 logger.info("Creating helper English pipeline for mixed zh-en text")
                 self._pipelines["a"] = KPipeline(
-                    lang_code="a", model=False, repo_id=settings.repo_id
+                    lang_code="a", model=False, repo_id=settings.model_repo_id
                 )
 
             if lang_code not in self._pipelines:
                 logger.info(f"Creating new pipeline for language code: {lang_code}")
                 pipeline_kwargs = {
                     "lang_code": lang_code,
+                    "repo_id": settings.model_repo_id,
                     "model": self._model,
                     "device": self._device,
-                    "repo_id": settings.repo_id,
                 }
                 if lang_code == "z":
                     pipeline_kwargs["en_callable"] = self._en_callable
@@ -110,6 +245,7 @@ class KokoroV1(BaseModelBackend):
         voice: Union[str, Tuple[str, Union[torch.Tensor, str]]],
         speed: float = 1.0,
         lang_code: Optional[str] = None,
+        _retry_oom: bool = True,
     ) -> AsyncGenerator[np.ndarray, None]:
         """Generate audio from phoneme tokens.
 
@@ -128,9 +264,10 @@ class KokoroV1(BaseModelBackend):
         if not self.is_loaded:
             raise RuntimeError("Model not loaded")
 
+        yielded = False
         try:
             # Memory management for GPU
-            if self._device == "cuda":
+            if self._device in ("cuda", "mps"):
                 if self._check_memory():
                     self._clear_memory()
 
@@ -153,19 +290,11 @@ class KokoroV1(BaseModelBackend):
                 voice_path = voice
                 voice_name = os.path.splitext(os.path.basename(voice_path))[0]
 
-            # Load voice tensor with proper device mapping
-            voice_tensor = await paths.load_voice_tensor(
-                voice_path, device=self._device
-            )
-            # Save back to a temporary file with proper device mapping
-            import tempfile
-
-            temp_dir = tempfile.gettempdir()
-            temp_path = os.path.join(
-                temp_dir, f"temp_voice_{os.path.basename(voice_path)}"
-            )
-            await paths.save_voice_tensor(voice_tensor, temp_path)
-            voice_path = temp_path
+            # Load voice tensor with caching to avoid repeated file I/O
+            voice_tensor = await self._get_voice_tensor(voice_path)
+            # KPipeline uses a tensor as-is only when it is a CPU FloatTensor; a path
+            # would be cached in pipeline.voices for the life of the process
+            voice_pack = voice_tensor.cpu()
 
             # Use provided lang_code, settings voice code override, or first letter of voice name
             if lang_code:  # api is given priority
@@ -180,32 +309,34 @@ class KokoroV1(BaseModelBackend):
             logger.debug(
                 f"Generating audio from tokens with lang_code '{pipeline_lang_code}': '{tokens[:100]}{'...' if len(tokens) > 100 else ''}'"
             )
-            with self._pipeline_lock:
-                results = list(
-                    pipeline.generate_from_tokens(
-                        tokens=tokens, voice=voice_path, speed=speed, model=self._model
-                    )
+            async for result in self._iterate_off_loop(
+                pipeline.generate_from_tokens(
+                    tokens=tokens, voice=voice_pack, speed=speed, model=self._model
                 )
-
-            for result in results:
+            ):
                 if result.audio is not None:
                     logger.debug(f"Got audio chunk with shape: {result.audio.shape}")
+                    yielded = True
                     yield result.audio.numpy()
                 else:
                     logger.warning("No audio in chunk")
 
         except Exception as e:
             logger.error(f"Generation failed: {e}")
+            # Retry once, and only before any audio went out, so a chunk is never repeated
             if (
-                self._device == "cuda"
+                _retry_oom
+                and not yielded
+                and self._device == "cuda"
                 and model_config.pytorch_gpu.retry_on_oom
                 and "out of memory" in str(e).lower()
             ):
                 self._clear_memory()
                 async for chunk in self.generate_from_tokens(
-                    tokens, voice, speed, lang_code
+                    tokens, voice, speed, lang_code, _retry_oom=False
                 ):
                     yield chunk
+                return
             raise
 
     async def generate(
@@ -215,6 +346,7 @@ class KokoroV1(BaseModelBackend):
         speed: float = 1.0,
         lang_code: Optional[str] = None,
         return_timestamps: Optional[bool] = False,
+        _retry_oom: bool = True,
     ) -> AsyncGenerator[AudioChunk, None]:
         """Generate audio using model.
 
@@ -232,9 +364,10 @@ class KokoroV1(BaseModelBackend):
         """
         if not self.is_loaded:
             raise RuntimeError("Model not loaded")
+        yielded = False
         try:
             # Memory management for GPU
-            if self._device == "cuda":
+            if self._device in ("cuda", "mps"):
                 if self._check_memory():
                     self._clear_memory()
 
@@ -257,19 +390,11 @@ class KokoroV1(BaseModelBackend):
                 voice_path = voice
                 voice_name = os.path.splitext(os.path.basename(voice_path))[0]
 
-            # Load voice tensor with proper device mapping
-            voice_tensor = await paths.load_voice_tensor(
-                voice_path, device=self._device
-            )
-            # Save back to a temporary file with proper device mapping
-            import tempfile
-
-            temp_dir = tempfile.gettempdir()
-            temp_path = os.path.join(
-                temp_dir, f"temp_voice_{os.path.basename(voice_path)}"
-            )
-            await paths.save_voice_tensor(voice_tensor, temp_path)
-            voice_path = temp_path
+            # Load voice tensor with caching to avoid repeated file I/O
+            voice_tensor = await self._get_voice_tensor(voice_path)
+            # KPipeline uses a tensor as-is only when it is a CPU FloatTensor; a path
+            # would be cached in pipeline.voices for the life of the process
+            voice_pack = voice_tensor.cpu()
 
             # Use provided lang_code, settings voice code override, or first letter of voice name
             pipeline_lang_code = (
@@ -286,14 +411,9 @@ class KokoroV1(BaseModelBackend):
             logger.debug(
                 f"Generating audio for text with lang_code '{pipeline_lang_code}': '{text[:100]}{'...' if len(text) > 100 else ''}'"
             )
-            with self._pipeline_lock:
-                results = list(
-                    pipeline(
-                        text, voice=voice_path, speed=speed, model=self._model
-                    )
-                )
-
-            for result in results:
+            async for result in self._iterate_off_loop(
+                pipeline(text, voice=voice_pack, speed=speed, model=self._model)
+            ):
                 if result.audio is not None:
                     logger.debug(f"Got audio chunk with shape: {result.audio.shape}")
                     word_timestamps = None
@@ -322,6 +442,8 @@ class KokoroV1(BaseModelBackend):
                                         continue
                                     if not token.text or not token.text.strip():
                                         continue
+                                    if token.start_ts is None or token.end_ts is None:
+                                        continue
 
                                     start_time = float(token.start_ts) + current_offset
                                     end_time = float(token.end_ts) + current_offset
@@ -340,7 +462,30 @@ class KokoroV1(BaseModelBackend):
                                 logger.error(
                                     f"Failed to process timestamps for chunk: {e}"
                                 )
+                    elif (
+                        return_timestamps
+                        and result.phonemes
+                        and type(getattr(pipeline, "g2p", None)).__name__ == "EspeakG2P"
+                    ):
+                        # espeak pipelines (es/fr/it/hi/pt) yield no timed
+                        # tokens; derive word times from the model's own
+                        # phoneme durations instead. Espeak-only: other
+                        # non-English G2Ps (ja/zh) have no space-separated
+                        # word groups to map.
+                        pred_dur = getattr(result, "pred_dur", None)
+                        if (
+                            pred_dur is None
+                            and getattr(result, "output", None) is not None
+                        ):
+                            pred_dur = getattr(result.output, "pred_dur", None)
+                        word_timestamps = _espeak_word_timestamps(
+                            result.graphemes,
+                            result.phonemes,
+                            pred_dur,
+                            g2p=getattr(pipeline, "g2p", None),
+                        )
 
+                    yielded = True
                     yield AudioChunk(
                         result.audio.numpy(), word_timestamps=word_timestamps
                     )
@@ -350,13 +495,18 @@ class KokoroV1(BaseModelBackend):
         except Exception as e:
             logger.error(f"Generation failed: {e}")
             if (
-                self._device == "cuda"
+                _retry_oom
+                and not yielded
+                and self._device == "cuda"
                 and model_config.pytorch_gpu.retry_on_oom
                 and "out of memory" in str(e).lower()
             ):
                 self._clear_memory()
-                async for chunk in self.generate(text, voice, speed, lang_code):
+                async for chunk in self.generate(
+                    text, voice, speed, lang_code, return_timestamps, _retry_oom=False
+                ):
                     yield chunk
+                return
             raise
 
     def _check_memory(self) -> bool:
@@ -364,7 +514,10 @@ class KokoroV1(BaseModelBackend):
         if self._device == "cuda":
             memory_gb = torch.cuda.memory_allocated() / 1e9
             return memory_gb > model_config.pytorch_gpu.memory_threshold
-        # MPS doesn't provide memory management APIs
+        if self._device == "mps":
+            # Counts the allocator's cache, which is what grows.
+            memory_gb = torch.mps.driver_allocated_memory() / 1e9
+            return memory_gb > model_config.pytorch_gpu.memory_threshold
         return False
 
     def _clear_memory(self) -> None:
@@ -385,6 +538,7 @@ class KokoroV1(BaseModelBackend):
         for pipeline in self._pipelines.values():
             del pipeline
         self._pipelines.clear()
+        self._voice_cache.clear()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()

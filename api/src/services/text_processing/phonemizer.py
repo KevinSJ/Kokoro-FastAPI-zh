@@ -4,9 +4,6 @@ from abc import ABC, abstractmethod
 
 import phonemizer
 
-from .normalizer import normalize_text
-from ...structures.schemas import NormalizationOptions
-
 phonemizers = {}
 _phonemizer_lock = threading.Lock()
 
@@ -97,10 +94,9 @@ def phonemize(text: str, language: str = "a") -> str:
         Phonemized text
     """
     global phonemizers
-    
+
     # Strip input text first to remove problematic leading/trailing spaces
     text = text.strip()
-    
     with _phonemizer_lock:
         if language not in phonemizers:
             phonemizers[language] = create_phonemizer(language)

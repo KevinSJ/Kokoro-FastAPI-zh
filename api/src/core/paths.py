@@ -3,8 +3,8 @@
 import io
 import json
 import os
-from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set
+import time
+from typing import Callable, List, Optional, Set
 
 import aiofiles
 import aiofiles.os
@@ -12,6 +12,49 @@ import torch
 from loguru import logger
 
 from .config import settings
+
+_CONTENT_TYPES = {
+    ".html": "text/html",
+    ".js": "application/javascript",
+    ".json": "application/json",
+    ".css": "text/css",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    # real media types so the webui can play downloads directly (#150)
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".pcm": "audio/pcm",
+}
+
+
+_API_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+
+
+def models_dir() -> str:
+    return os.path.join(_API_DIR, settings.model_dir)
+
+
+def voices_dir() -> str:
+    return os.path.join(_API_DIR, settings.voices_dir)
+
+
+def _resolve_within(search_path: str, filename: str) -> Optional[str]:
+    root = os.path.realpath(search_path)
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    candidate = os.path.normpath(os.path.join(root, filename))
+    if not candidate.startswith(prefix):
+        logger.warning(f"Rejected path outside {root}: {filename}")
+        return None
+    return os.path.realpath(candidate)
 
 
 async def _find_file(
@@ -27,21 +70,18 @@ async def _find_file(
         filter_fn: Optional function to filter files
 
     Returns:
-        Absolute path to file
+        Resolved absolute path to file
 
     Raises:
-        RuntimeError: If file not found
+        FileNotFoundError: If no readable file is found inside a search path
     """
-    if os.path.isabs(filename) and await aiofiles.os.path.exists(filename):
-        return filename
-
     for path in search_paths:
-        full_path = os.path.join(path, filename)
-        if await aiofiles.os.path.exists(full_path):
+        full_path = _resolve_within(path, filename)
+        if full_path and await aiofiles.os.path.isfile(full_path):
             if filter_fn is None or filter_fn(full_path):
                 return full_path
 
-    raise FileNotFoundError(f"File not found: {filename} in paths: {search_paths}")
+    raise FileNotFoundError(f"File not found: {filename}")
 
 
 async def _scan_directories(
@@ -85,15 +125,9 @@ async def get_model_path(model_name: str) -> str:
         Absolute path to model file
 
     Raises:
-        RuntimeError: If model not found
+        FileNotFoundError: If model not found
     """
-    # Get api directory path (two levels up from core)
-    api_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-
-    # Construct model directory path relative to api directory
-    model_dir = os.path.join(api_dir, settings.model_dir)
-
-    # Ensure model directory exists
+    model_dir = models_dir()
     os.makedirs(model_dir, exist_ok=True)
 
     # Search in model directory
@@ -113,15 +147,9 @@ async def get_voice_path(voice_name: str) -> str:
         Absolute path to voice file
 
     Raises:
-        RuntimeError: If voice not found
+        FileNotFoundError: If voice not found
     """
-    # Get api directory path
-    api_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-
-    # Construct voice directory path relative to api directory
-    voice_dir = os.path.join(api_dir, settings.voices_dir)
-
-    # Ensure voice directory exists
+    voice_dir = voices_dir()
     os.makedirs(voice_dir, exist_ok=True)
 
     voice_file = f"{voice_name}.pt"
@@ -139,13 +167,7 @@ async def list_voices() -> List[str]:
     Returns:
         List of voice names (without .pt extension)
     """
-    # Get api directory path
-    api_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-
-    # Construct voice directory path relative to api directory
-    voice_dir = os.path.join(api_dir, settings.voices_dir)
-
-    # Ensure voice directory exists
+    voice_dir = voices_dir()
     os.makedirs(voice_dir, exist_ok=True)
 
     # Search in voice directory
@@ -156,11 +178,11 @@ async def list_voices() -> List[str]:
         return name.endswith(".pt")
 
     voices = await _scan_directories(search_paths, filter_voice_files)
-    return sorted([name[:-3] for name in voices])  # Remove .pt extension
+    return sorted([name.removesuffix(".pt") for name in voices])
 
 
 async def load_voice_tensor(
-    voice_path: str, device: str = "cpu", weights_only=False
+    voice_path: str, device: str = "cpu", weights_only=True
 ) -> torch.Tensor:
     """Load voice tensor from file.
 
@@ -227,7 +249,7 @@ async def load_model_weights(path: str, device: str = "cpu") -> dict:
     """Load model weights asynchronously.
 
     Args:
-        path: Path to model file (.pth or .onnx)
+        path: Path to model file (.pth)
         device: Device to load model to
 
     Returns:
@@ -292,7 +314,7 @@ async def get_web_file_path(filename: str) -> str:
         Absolute path to file
 
     Raises:
-        RuntimeError: If file not found
+        FileNotFoundError: If file not found
     """
     # Get project root directory (four levels up from core to get to project root)
     root_dir = os.path.dirname(
@@ -319,17 +341,7 @@ async def get_content_type(path: str) -> str:
         Content type string
     """
     ext = os.path.splitext(path)[1].lower()
-    return {
-        ".html": "text/html",
-        ".js": "application/javascript",
-        ".css": "text/css",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".svg": "image/svg+xml",
-        ".ico": "image/x-icon",
-    }.get(ext, "application/octet-stream")
+    return _CONTENT_TYPES.get(ext, "application/octet-stream")
 
 
 async def verify_model_path(model_path: str) -> bool:
@@ -344,12 +356,13 @@ async def cleanup_temp_files() -> None:
             await aiofiles.os.makedirs(settings.temp_file_dir, exist_ok=True)
             return
 
+        now = time.time()
+        max_age = settings.max_temp_dir_age_hours * 3600
         entries = await aiofiles.os.scandir(settings.temp_file_dir)
         for entry in entries:
             if entry.is_file():
                 stat = await aiofiles.os.stat(entry.path)
-                max_age = stat.st_mtime + (settings.max_temp_dir_age_hours * 3600)
-                if max_age < stat.st_mtime:
+                if now - stat.st_mtime > max_age:
                     try:
                         await aiofiles.os.remove(entry.path)
                         logger.info(f"Cleaned up old temp file: {entry.name}")

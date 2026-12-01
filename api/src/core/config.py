@@ -1,18 +1,33 @@
-import torch
+from importlib.metadata import (
+    PackageNotFoundError,
+    version as _pkg_version,
+)
+from pathlib import Path
+
+from dotenv import dotenv_values
+from pydantic import model_validator
 from pydantic_settings import BaseSettings
+
+
+def _read_version() -> str:
+    version_file = Path(__file__).resolve().parents[3] / "VERSION"
+    if version_file.exists():
+        return version_file.read_text().strip()
+    try:
+        return _pkg_version("kokoro-fastapi")
+    except PackageNotFoundError:
+        return "0.0.0"
 
 
 class Settings(BaseSettings):
     # API Settings
     api_title: str = "Kokoro TTS API"
     api_description: str = "API for text-to-speech generation using Kokoro"
-    api_version: str = "1.0.0"
+    api_version: str = _read_version()
     host: str = "0.0.0.0"
     port: int = 8880
 
     # Application Settings
-    output_dir: str = "output"
-    output_dir_size_limit_mb: float = 500.0  # Maximum size of output directory in MB
     default_voice: str = "zf_094"
     default_voice_code: str | None = (
         None  # If set, overrides the first letter of voice name, though api call param still takes precedence
@@ -21,23 +36,56 @@ class Settings(BaseSettings):
     device_type: str | None = (
         None  # Will be auto-detected if None, can be "cuda", "mps", or "cpu"
     )
+    enable_miopen: bool = False  # ROCm only: MIOpen compiles a kernel per unseen tensor shape, which negatively impacts performance as Kokoro hits it every request
     allow_local_voice_saving: bool = (
         False  # Whether to allow saving combined voices locally
     )
-    repo_id: str = "hexgrad/Kokoro-82M-v1.1-zh"
-    kokoro_v1_file: str = "v1_1_zh/kokoro-v1_1-zh.pth"
+    allow_dev_unload: bool = (
+        False  # Whether to expose /dev/model, POST /dev/unload, and POST /dev/reload
+    )
+    enable_inno_tuner: bool = False  # Whether to expose POST /dev/tune
+    model_auto_unload_timeout_seconds: float = (
+        0.0  # Idle seconds before unloading; 0 disables auto-unload
+    )
+    enable_debug_endpoints: bool = (
+        False  # Whether to expose /debug/* host and process introspection routes
+    )
+    enable_voice_tags: bool = True  # Kill switch for [voice:...] parsing and /dev/dialogue, for deployments proxying untrusted text
+    enable_websocket_tts: bool = True  # Kill switch for the ElevenLabs, Cartesia and OpenAI Realtime compatible websocket routes
+    enable_ssml: bool = True  # Kill switch for SSML translation, the /dev/ssml routes and ssml=true on the speech endpoints 403 when off
 
     # Container absolute paths
     model_dir: str = "/app/api/src/models"  # Absolute path in container
     voices_dir: str = "/app/api/src/voices/v1_1_zh"  # Absolute path in container
+    model_repo_id: str = "hexgrad/Kokoro-82M-v1.1-zh"  # silences warnings, picks g2p version; weights only load from model_dir
+    repo_id: str | None = None  # Compatibility alias for REPO_ID env var
+    kokoro_v1_file: str = "v1_1_zh/kokoro-v1_1-zh.pth"
+
+    @model_validator(mode="after")
+    def _sync_repo_id(self) -> "Settings":
+        if self.repo_id is not None and "model_repo_id" not in self.model_fields_set:
+            self.model_repo_id = self.repo_id
+        self.repo_id = self.model_repo_id
+        return self
 
     # Audio Settings
-    sample_rate: int = 24000
     default_volume_multiplier: float = 1.0
     # Text Processing Settings
     target_min_tokens: int = 175  # Target minimum tokens per chunk
     target_max_tokens: int = 250  # Target maximum tokens per chunk
     absolute_max_tokens: int = 450  # Absolute maximum tokens per chunk
+    ssml_max_depth: int = (
+        10  # Deepest SSML element nesting translated, real documents sit at 2-5
+    )
+    max_pause_duration_s: float = 60.0
+    max_total_pause_s: float = 300.0  # Total silence one request may ask for
+    unspoken_input_pause_s: float = (
+        0.3  # Silence for input with nothing to speak, 0 for an empty stream or 400
+    )
+    max_input_length: int = 1_000_000  # Characters of text one request may submit
+    max_request_body_mb: int = (
+        32  # MB one request body may carry, refused with 413 before parsing
+    )
     advanced_text_normalization: bool = True  # Preproesses the text before misiki
     voice_weight_normalization: bool = (
         True  # Normalize the voice weights so they add up to 1
@@ -59,6 +107,9 @@ class Settings(BaseSettings):
     web_player_path: str = "web"  # Path to web player static files
     cors_origins: list[str] = ["*"]  # CORS origins for web player
     cors_enabled: bool = True  # Whether to enable CORS
+    api_keys: list[
+        str
+    ] = []  # When set, API routes need "Authorization: Bearer <key>" with one of these
 
     # Temp File Settings for WEB Ui
     temp_file_dir: str = "api/temp_files"  # Directory for temporary audio files (relative to project root)
@@ -68,6 +119,7 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        extra = "ignore"  # a stale or unrelated key in a user's .env must not stop the server booting
 
     def get_device(self) -> str:
         """Get the appropriate device based on settings and availability"""
@@ -78,6 +130,8 @@ class Settings(BaseSettings):
             return self.device_type
 
         # Auto-detect device
+        import torch
+
         if torch.backends.mps.is_available():
             return "mps"
         elif torch.cuda.is_available():
@@ -86,3 +140,12 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def unrecognized_env_file_keys() -> list[str]:
+    """Keys in the env file that match no setting, ignored at load so the caller can warn about them"""
+    env_file = Path(str(Settings.model_config.get("env_file") or ""))
+    if not env_file.is_file():
+        return []
+    known = {name.lower() for name in Settings.model_fields}
+    return sorted(k for k in dotenv_values(env_file) if k.lower() not in known)

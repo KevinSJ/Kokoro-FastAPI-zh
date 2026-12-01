@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1
+
 FROM rocm/dev-ubuntu-24.04:6.4.4-complete
 ENV DEBIAN_FRONTEND=noninteractive \
     PHONEMIZER_ESPEAK_PATH=/usr/bin \
@@ -12,7 +14,6 @@ RUN apt-get update && apt upgrade -y && apt-get install -y --no-install-recommen
     git \
     libsndfile1 \
     curl \
-    ffmpeg \
     wget \
     nano \
     g++ \
@@ -47,16 +48,25 @@ USER appuser
 WORKDIR /app
 
 # Copy dependency files
-COPY --chown=appuser:appuser pyproject.toml ./pyproject.toml
+COPY --chown=appuser:appuser pyproject.toml uv.lock ./
 
 ENV PHONEMIZER_ESPEAK_PATH=/usr/bin \
     PHONEMIZER_ESPEAK_DATA=/usr/share/espeak-ng-data \
-    ESPEAK_DATA_PATH=/usr/share/espeak-ng-data
+    ESPEAK_DATA_PATH=/usr/share/espeak-ng-data \
+    UV_COMPILE_BYTECODE=1
 
 # Install dependencies with GPU extras (using cache mounts)
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python 3.12 && \
-    uv sync --extra rocm
+    uv sync --frozen --extra rocm
+
+# Japanese support requires the UniDic dictionary (~526MB on disk) for fugashi/MeCab.
+# Enabled by default; set --build-arg INCLUDE_JAPANESE=false to skip and shave the image.
+# Keep true. Setting false silently breaks ja generation.
+ARG INCLUDE_JAPANESE=true
+RUN if [ "$INCLUDE_JAPANESE" = "true" ]; then \
+        .venv/bin/python -m unidic download; \
+    fi
 
 # Run kdb files (shape files for MIOpen)
 ENV ROCM_VERSION=6.4.4
@@ -71,25 +81,49 @@ RUN cd /tmp && wget https://archive.archlinux.org/packages/r/rocblas/rocblas-${R
     && rm -rf /app/.venv/lib/python3.12/site-packages/torch/lib/rocblas/library/ \
     && mv ./opt/rocm/lib/rocblas/library/ /app/.venv/lib/python3.12/site-packages/torch/lib/rocblas/
 
-# Copy project files including models
-COPY --chown=appuser:appuser api ./api
+# download_model.py re-downloads via entrypoint
+COPY --chown=appuser:appuser docker/scripts/download_model.py ./download_model.py
+# local model bakes here so the download no-ops;
+COPY --chown=appuser:appuser api/src/models ./api/src/models
+COPY --chown=appuser:appuser api/src/voices ./api/src/voices
+ARG DOWNLOAD_MODEL=true
+RUN if [ "$DOWNLOAD_MODEL" = "true" ]; then \
+    .venv/bin/python download_model.py --output api/src/models/v1_1_zh --voices-output api/src/voices/v1_1_zh; \
+    fi
+
+# model and voices already baked above
+COPY --exclude=src/models --exclude=src/voices --chown=appuser:appuser api ./api
 COPY --chown=appuser:appuser web ./web
+COPY --chown=appuser:appuser VERSION ./VERSION
 COPY --chown=appuser:appuser docker/scripts/ ./
+COPY --chown=appuser:appuser docker/rocm/warmup_miopen.py /app/docker/rocm/warmup_miopen.py
 
 RUN chmod +x ./entrypoint.sh
 
-# Set all environment variables in one go
+# Pre-create MIOpen cache dirs so named-volume mounts inherit appuser
+# ownership (Docker would otherwise create the mount target as root:root
+# and MIOpen as uid 1000 could not write to it on first run).
+RUN mkdir -p /home/appuser/.config/miopen /home/appuser/.cache/miopen
+
+# Set all environment variables in one go.
+# MIOPEN_FIND_MODE=2 (FAST): reuse the on-disk find DB when present, fall back
+# to immediate-mode heuristics otherwise. Cheap default that avoids the 5-60s
+# per-shape kernel search on first hit. See docker/rocm/warmup_miopen.py to
+# pre-populate the cache for best-case latency. Override at runtime to redo
+# the search (e.g. MIOPEN_FIND_MODE=3 + MIOPEN_FIND_ENFORCE=3).
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app:/app/api \
     PATH="/app/.venv/bin:$PATH" \
     UV_LINK_MODE=copy \
     USE_GPU=true \
+    MODEL_REPO_ID=hexgrad/Kokoro-82M-v1.1-zh \
     REPO_ID=hexgrad/Kokoro-82M-v1.1-zh \
     DEFAULT_VOICE=zf_094 \
     KOKORO_V1_FILE=v1_1_zh/kokoro-v1_1-zh.pth \
     VOICES_DIR=/app/api/src/voices/v1_1_zh \
     DOWNLOAD_MODEL=true \
-    DEVICE="gpu"
+    DEVICE="gpu" \
+    MIOPEN_FIND_MODE=2
 
 # Run FastAPI server through entrypoint.sh
 CMD ["./entrypoint.sh"]

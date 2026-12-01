@@ -5,18 +5,18 @@ services:
     container_name: kokoro-fastapi-v1_0-gpu
     build:
       context: ../..
-      dockerfile: docker/gpu/Dockerfile
+      dockerfile: docker/gpu/Dockerfile.optimized
     volumes:
       - ../../api:/app/api
       - ./models:/app/api/src/models
       - ./voices:/app/api/src/voices
-    user: "1001:1001"
     ports:
       - "8880:8880"
     environment:
       - PYTHONPATH=/app:/app/api
       - USE_GPU=true
       - PYTHONUNBUFFERED=1
+      - MODEL_REPO_ID=hexgrad/Kokoro-82M
       - REPO_ID=hexgrad/Kokoro-82M
       - DEFAULT_VOICE=af_bella
       - KOKORO_V1_FILE=v1_0/kokoro-v1_0.pth

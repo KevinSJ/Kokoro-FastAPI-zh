@@ -6,9 +6,26 @@ from typing import Optional
 
 import av
 import numpy as np
-import soundfile as sf
 from loguru import logger
-from pydub import AudioSegment
+
+
+def set_wav_sizes(data: bytes) -> bytes:
+    """Replace the streaming size placeholders in a complete WAV with the real sizes."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return data
+    if len(data) > 0xFFFFFFFF:
+        logger.warning("WAV over 4 GiB, using placeholder streaming size")
+        return data
+    out = bytearray(data)
+    struct.pack_into("<I", out, 4, len(out) - 8)
+    pos = 12
+    while pos + 8 <= len(out):
+        if out[pos : pos + 4] == b"data":
+            struct.pack_into("<I", out, pos + 4, len(out) - pos - 8)
+            break
+        (size,) = struct.unpack_from("<I", out, pos + 4)
+        pos += 8 + size + (size & 1)
+    return bytes(out)
 
 
 class StreamingAudioWriter:
@@ -34,16 +51,16 @@ class StreamingAudioWriter:
                 self.output_buffer = BytesIO()
                 container_options = {}
                 # Try disabling Xing VBR header for MP3 to fix iOS timeline reading issues
-                if self.format == 'mp3':
+                if self.format == "mp3":
                     # Disable Xing VBR header
-                    container_options = {'write_xing': '0'}
+                    container_options = {"write_xing": "0"}
                     logger.debug("Disabling Xing VBR header for MP3 encoding.")
 
                 self.container = av.open(
                     self.output_buffer,
                     mode="w",
                     format=self.format if self.format != "aac" else "adts",
-                    options=container_options # Pass options here
+                    options=container_options,  # Pass options here
                 )
                 self.stream = self.container.add_stream(
                     codec_map[self.format],
@@ -51,10 +68,12 @@ class StreamingAudioWriter:
                     layout="mono" if self.channels == 1 else "stereo",
                 )
                 # Set bit_rate only for codecs where it's applicable and useful
-                if self.format in ['mp3', 'aac', 'opus']:
+                if self.format in ["mp3", "aac", "opus"]:
                     self.stream.bit_rate = 128000
         else:
-            raise ValueError(f"Unsupported format: {self.format}") # Use self.format here
+            raise ValueError(
+                f"Unsupported format: {self.format}"
+            )  # Use self.format here
 
     def close(self):
         if getattr(self, "container", None) is not None:
@@ -64,12 +83,14 @@ class StreamingAudioWriter:
                 pass
             self.container = None
 
-        if getattr(self, "output_buffer", None) is not None:
+        if (
+            getattr(self, "output_buffer", None) is not None
+            and not self.output_buffer.closed
+        ):
             try:
                 self.output_buffer.close()
             except Exception:
                 pass
-            self.output_buffer = None
 
     def write_chunk(
         self, audio_data: Optional[np.ndarray] = None, finalize: bool = False
@@ -83,20 +104,36 @@ class StreamingAudioWriter:
 
         if finalize:
             if self.format != "pcm":
-                if getattr(self, "container", None) is not None:
-                    # Flush stream encoder
-                    packets = self.stream.encode(None)
-                    for packet in packets:
-                        self.container.mux(packet)
+                if getattr(self, "container", None) is None:
+                    return b""
 
-                    # Closing the container handles writing the trailer and finalizing the file.
-                    logger.debug("Muxed final packets.")
+                # Flush stream encoder
+                packets = self.stream.encode(None)
+                for packet in packets:
+                    self.container.mux(packet)
 
-                    # Get the final bytes from the buffer *before* closing it
+                # ogg writes its last audio page during close, read after; other muxers only seek back to patch headers at pos 0 of the truncated buffer, read first (#497)
+                if self.format == "opus":
+                    try:
+                        self.container.close()
+                    except Exception:
+                        pass
+                    self.container = None
                     data = self.output_buffer.getvalue()
-                    self.close() # Close container and buffer
-                    return data
-                return b""
+                else:
+                    data = self.output_buffer.getvalue()
+                    try:
+                        self.container.close()
+                    except Exception:
+                        pass
+                    self.container = None
+                logger.debug("Closed container, finalize complete.")
+
+                try:
+                    self.output_buffer.close()
+                except Exception:
+                    pass
+                return data
 
         if audio_data is None or len(audio_data) == 0:
             return b""
