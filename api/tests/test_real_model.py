@@ -21,7 +21,7 @@ import torch
 from fastapi.testclient import TestClient
 
 from api.src.core.config import settings
-from api.src.core.model_config import model_config
+from api.src.core.model_config import ModelConfig
 from api.src.inference.model_manager import ModelManager
 from api.src.inference.voice_manager import VoiceManager
 from api.src.main import app
@@ -57,7 +57,10 @@ def client(tmp_path_factory):
         patch.object(settings, "voices_dir", VOICES_DIR),
         patch.object(settings, "default_voice", "af_heart"),
         patch.object(settings, "model_repo_id", "hexgrad/Kokoro-82M"),
-        patch.object(model_config, "pytorch_kokoro_v1_file", "v1_0/kokoro-v1_0.pth"),
+        patch(
+            "api.src.inference.model_manager.model_config",
+            ModelConfig(pytorch_kokoro_v1_file="v1_0/kokoro-v1_0.pth"),
+        ),
         patch.object(settings, "use_gpu", False),
         patch.object(
             settings, "temp_file_dir", str(tmp_path_factory.mktemp("temp_files"))
