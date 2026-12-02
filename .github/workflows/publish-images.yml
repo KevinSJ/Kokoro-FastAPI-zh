@@ -56,9 +56,9 @@ jobs:
 
       - name: Build and push GPU image
         run: |
-          docker buildx bake gpu \
-            --set gpu.platform=linux/amd64 \
-            --set gpu.tags=${REGISTRY}/${OWNER_LC}/${IMAGE_BASENAME_LC}-gpu:${VERSION} \
+          docker buildx bake gpu-amd64 \
+            --set gpu-amd64.platform=linux/amd64 \
+            --set gpu-amd64.tags=${REGISTRY}/${OWNER_LC}/${IMAGE_BASENAME_LC}-gpu:${VERSION} \
             --push
 
       - name: Create GPU latest tag alias

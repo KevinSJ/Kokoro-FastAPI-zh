@@ -2,17 +2,22 @@
     "models": {
         "tts-1": "kokoro-v1_1-zh",
         "tts-1-hd": "kokoro-v1_1-zh",
-        "kokoro": "kokoro-v1_1-zh"
+        "kokoro": "kokoro-v1_1-zh",
+        "gpt-4o-mini-tts": "kokoro-v1_1-zh"
     },
     "voices": {
-        "alloy": "am_v0adam",
-        "ash": "af_v0nicole",
-        "coral": "bf_v0emma",
-        "echo": "af_v0bella",
+        "alloy": "am_adam",
+        "ash": "af_nicole",
+        "coral": "bf_emma",
+        "echo": "af_bella",
         "fable": "af_sarah",
         "onyx": "bm_george",
         "nova": "bf_isabella",
         "sage": "am_michael",
-        "shimmer": "af_sky"
+        "shimmer": "af_sky",
+        "marin": "af_heart",
+        "cedar": "am_fenrir",
+        "verse": "am_puck",
+        "ballad": "bm_fable"
     }
 }
