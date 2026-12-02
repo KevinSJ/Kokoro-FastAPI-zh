@@ -52,6 +52,10 @@ def client(tmp_path_factory):
     """One client per module: loading and warming the model costs seconds."""
     from api.src.routers import openai_compatible
 
+    openai_compatible._tts_service = None
+    ModelManager._instance = None
+    VoiceManager._instance = None
+
     with (
         patch.object(settings, "model_dir", MODEL_DIR),
         patch.object(settings, "voices_dir", VOICES_DIR),
